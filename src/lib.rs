@@ -101,6 +101,8 @@ pub struct ScenarioResult {
     pub recovered_count: usize,
     pub missing_keys: Vec<String>,
     pub corrupted_keys: Vec<String>,
+    #[serde(default)]
+    pub unexpected_keys: Vec<String>,
     pub recovery_micros: u128,
     pub notes: String,
 }
@@ -117,7 +119,7 @@ pub struct CrashReport {
 impl CrashReport {
     /// Returns `true` if every executed scenario preserved all durability invariants.
     pub fn all_passed(&self) -> bool {
-        self.results.iter().all(|r| r.passed)
+        !self.results.is_empty() && self.results.iter().all(|r| r.passed)
     }
 
     /// Renders a self-contained HTML report with summary cards and a scenario matrix.
@@ -132,13 +134,14 @@ impl CrashReport {
                 "<span class=\"fail\">FAIL</span>"
             };
             rows.push_str(&format!(
-                "<tr><td>{}</td><td>{}</td><td>{}/{}</td><td>{}</td><td>{}</td><td>{} µs</td><td>{}</td></tr>\n",
+                "<tr><td>{}</td><td>{}</td><td>{}/{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} µs</td><td>{}</td></tr>\n",
                 escape_html(&r.label),
                 badge,
                 r.recovered_count,
                 r.acked_count,
                 r.missing_keys.len(),
                 r.corrupted_keys.len(),
+                r.unexpected_keys.len(),
                 r.recovery_micros,
                 escape_html(&r.notes),
             ));
@@ -155,7 +158,7 @@ impl CrashReport {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>CrashAtlas Report — {engine}</title>
+<title>CrashAtlas Report | {engine}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 2rem auto; max-width: 1020px; padding: 0 1rem; background: #0b0f14; color: #e6edf3; }}
   h1, h2 {{ margin-bottom: 0.4rem; }}
@@ -180,7 +183,7 @@ impl CrashReport {
   </div>
   <h2>Fault Injection Matrix</h2>
   <table>
-    <thead><tr><th>Scenario</th><th>Status</th><th>Recovered</th><th>Missing</th><th>Corrupted</th><th>Recovery Time</th><th>Notes</th></tr></thead>
+    <thead><tr><th>Scenario</th><th>Status</th><th>Recovered</th><th>Missing</th><th>Corrupted</th><th>Unexpected</th><th>Recovery Time</th><th>Notes</th></tr></thead>
     <tbody>
       {rows}
     </tbody>
@@ -207,6 +210,42 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Compare recovered rows with a known committed snapshot, including extra keys.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RecoveryDiff {
+    pub missing: Vec<String>,
+    pub corrupted: Vec<String>,
+    pub unexpected: Vec<String>,
+}
+
+impl RecoveryDiff {
+    pub fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.corrupted.is_empty() && self.unexpected.is_empty()
+    }
+}
+
+/// Use only at a known commit boundary. An ambiguous commit needs a separate oracle.
+pub fn compare_recovery(
+    expected: &BTreeMap<String, Vec<u8>>,
+    actual: &BTreeMap<String, Vec<u8>>,
+) -> RecoveryDiff {
+    let mut diff = RecoveryDiff::default();
+    for (key, value) in expected {
+        match actual.get(key) {
+            None => diff.missing.push(key.clone()),
+            Some(v) if v != value => diff.corrupted.push(key.clone()),
+            _ => {}
+        }
+    }
+    diff.unexpected.extend(
+        actual
+            .keys()
+            .filter(|k| !expected.contains_key(*k))
+            .cloned(),
+    );
+    diff
+}
+
 /// Executes fault-injection suites against any [`StorageEngine`].
 pub struct CrashRunner;
 
@@ -215,14 +254,27 @@ impl CrashRunner {
         base_dir: &Path,
         config: SuiteConfig,
     ) -> Result<CrashReport, CrashError> {
+        if config.scenarios.is_empty() || config.acked_records == 0 {
+            return Err(CrashError::Engine(
+                "Specify at least one scenario and record".into(),
+            ));
+        }
+        fs::create_dir_all(base_dir)?;
+        // Never delete a caller's existing work directory.
+        let mut attempt = 0u64;
+        let work = loop {
+            let path = base_dir.join(format!("run-{}-{attempt}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
         let mut results = Vec::with_capacity(config.scenarios.len());
 
         for (idx, scenario) in config.scenarios.iter().enumerate() {
-            let run_dir = base_dir.join(format!("scenario_{idx}"));
-            if run_dir.exists() {
-                fs::remove_dir_all(&run_dir)?;
-            }
-            fs::create_dir_all(&run_dir)?;
+            let run_dir = work.join(format!("scenario_{idx}"));
+            fs::create_dir(&run_dir)?;
 
             let mut expected = BTreeMap::new();
             {
@@ -242,37 +294,17 @@ impl CrashRunner {
             let recovered = E::recover_all(&run_dir)?;
             let recovery_micros = start.elapsed().as_micros();
 
-            // For BitFlipLastFrame, the last frame was intentionally corrupted on disk;
-            // a valid CRC-protected WAL drops the corrupted tail frame or keeps prior frames.
-            let allow_last_dropped = matches!(scenario, FaultScenario::BitFlipLastFrame { .. });
-            let last_key = format!("k_{:04}", config.acked_records.saturating_sub(1));
-
-            let mut missing_keys = Vec::new();
-            let mut corrupted_keys = Vec::new();
-            for (k, v) in &expected {
-                match recovered.get(k) {
-                    None => {
-                        if !(allow_last_dropped && *k == last_key) {
-                            missing_keys.push(k.clone());
-                        }
-                    }
-                    Some(actual) => {
-                        if actual != v {
-                            corrupted_keys.push(k.clone());
-                        }
-                    }
-                }
-            }
-
-            let passed = missing_keys.is_empty() && corrupted_keys.is_empty();
+            let diff = compare_recovery(&expected, &recovered);
+            let passed = diff.is_empty();
             results.push(ScenarioResult {
                 scenario: scenario.clone(),
                 label: scenario.label(),
                 passed,
                 acked_count: expected.len(),
                 recovered_count: recovered.len(),
-                missing_keys,
-                corrupted_keys,
+                missing_keys: diff.missing,
+                corrupted_keys: diff.corrupted,
+                unexpected_keys: diff.unexpected,
                 recovery_micros,
                 notes: note,
             });
@@ -283,6 +315,7 @@ impl CrashRunner {
             acked_records_per_scenario: config.acked_records,
             results,
             limitations: vec![
+                "The bit flip damages committed data. A CRC can detect that damage but cannot restore the missing record.".into(),
                 "Userspace byte-level fault injection; does not model kernel/controller write-reordering across separate fsync barriers.".into(),
                 "Evaluates single-process crash-and-recover cycles rather than concurrent multi-writer contention.".into(),
             ],
@@ -291,8 +324,13 @@ impl CrashRunner {
 }
 
 fn inject_fault(log_path: &Path, scenario: &FaultScenario) -> Result<String, CrashError> {
-    if !log_path.exists() {
-        return Ok("No primary log file found; skipped byte injection.".into());
+    if matches!(
+        scenario,
+        FaultScenario::TornTailWrite { keep_bytes: 0 }
+            | FaultScenario::TrailingZeroPad { zero_bytes: 0 }
+            | FaultScenario::CorruptUnackedAppend { garbage_bytes: 0 }
+    ) {
+        return Err(CrashError::Engine("Cannot append zero bytes".into()));
     }
     match scenario {
         FaultScenario::CleanShutdown => Ok("No fault injected.".into()),
@@ -304,17 +342,21 @@ fn inject_fault(log_path: &Path, scenario: &FaultScenario) -> Result<String, Cra
             let partial = vec![0xAAu8; *keep_bytes];
             file.write_all(&partial)?;
             file.sync_all()?;
-            Ok(format!("Appended {keep_bytes}B partial frame after {len}B durable prefix."))
+            Ok(format!(
+                "Appended {keep_bytes}B partial frame after {len}B durable prefix."
+            ))
         }
         FaultScenario::BitFlipLastFrame { offset_from_end } => {
             let mut data = fs::read(log_path)?;
-            if data.len() > *offset_from_end {
+            if (1..=data.len()).contains(offset_from_end) {
                 let idx = data.len() - offset_from_end;
-                data[idx] ^= 0xFF;
+                data[idx] ^= 1;
                 fs::write(log_path, data)?;
-                Ok(format!("Flipped 8 bits at -{offset_from_end}B from EOF."))
+                Ok(format!("Flipped one bit at -{offset_from_end}B from EOF."))
             } else {
-                Ok("File shorter than offset; skipped bit-flip.".into())
+                Err(CrashError::Engine(
+                    "Offset must be within 1..=file length".into(),
+                ))
             }
         }
         FaultScenario::TrailingZeroPad { zero_bytes } => {
@@ -409,7 +451,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_wal_passes_all_fault_scenarios_and_renders_html() {
+    fn compare_reports_each_kind_of_mismatch() {
+        let expected = BTreeMap::from([("a".into(), vec![1]), ("b".into(), vec![2])]);
+        let actual = BTreeMap::from([("b".into(), vec![3]), ("c".into(), vec![4])]);
+        let diff = compare_recovery(&expected, &actual);
+        assert_eq!(diff.missing, ["a"]);
+        assert_eq!(diff.corrupted, ["b"]);
+        assert_eq!(diff.unexpected, ["c"]);
+        assert!(!diff.is_empty());
+    }
+
+    #[test]
+    fn invalid_offsets_do_not_count_as_tests() {
+        let dir = std::env::temp_dir().join(format!("atlas-offset-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("test.log");
+        let flip = |offset_from_end| {
+            inject_fault(&path, &FaultScenario::BitFlipLastFrame { offset_from_end })
+        };
+        assert!(flip(1).is_err());
+        fs::write(&path, [0u8]).unwrap();
+        assert!(flip(0).is_err());
+        assert!(flip(2).is_err());
+        flip(1).unwrap();
+        assert_eq!(fs::read(path).unwrap(), [1]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reference_wal_reports_loss_of_a_damaged_acknowledged_frame() {
         let dir = std::env::temp_dir().join(format!(
             "crash_atlas_test_{}",
             std::time::SystemTime::now()
@@ -417,9 +487,15 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let saved = dir.join("scenario_0/user-data");
+        fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        fs::write(&saved, "untouched").unwrap();
         let report =
             CrashRunner::run_suite::<ReferenceWalEngine>(&dir, SuiteConfig::default()).unwrap();
-        assert!(report.all_passed(), "report had failures: {report:#?}");
+        assert_eq!(fs::read_to_string(saved).unwrap(), "untouched");
+        assert!(!report.all_passed());
+        assert_eq!(report.results[2].missing_keys, ["k_0024"]);
+        assert_eq!(report.results.iter().filter(|r| r.passed).count(), 4);
         let html = report.render_html();
         assert!(html.contains("ReferenceCrc32Wal"));
         assert!(html.contains("PASS"));
