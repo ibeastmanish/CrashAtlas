@@ -1,0 +1,13 @@
+[package]
+name = "external-recovery-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+redb = "2.6"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "1"
+crash-atlas = { path = ".." }
