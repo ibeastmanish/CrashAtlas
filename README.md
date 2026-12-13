@@ -1,42 +1,44 @@
 # CrashAtlas
 
-**CrashAtlas** is an open-source crash-consistency and recovery testing platform for storage engines, write-ahead logs (WALs), and embedded key-value stores.
+Compare recovered key/value rows with the acknowledged snapshot. The reference log explicitly shows the difference between detecting damage and recovering a lost record.
 
-> **Scope & Limitations (Transparent):** CrashAtlas simulates process termination, torn writes, trailing garbage, and mid-record corruption at the file/byte-image level in userspace. It does **not** replace kernel-level block-layer fault injection (e.g. `dm-flakey` / QEMU power-cut) for testing hardware disk-controller reordering.
+## Run the five local file checks
 
-## What CrashAtlas Tests
-
-1. **Acknowledged-Write Durability:** Any write acknowledged before a simulated crash MUST survive recovery intact.
-2. **Atomic Prefix Recovery:** Unacknowledged / in-flight writes may either succeed completely or be rolled back cleanly, but MUST NEVER produce half-written/corrupted state.
-3. **Fault Injection Matrix:**
-   - `CleanShutdown` — baseline recovery after normal close
-   - `TornTailWrite { keep_bytes }` — power loss mid-append leaving a truncated frame
-   - `BitFlipCorruption { offset_from_end }` — silent storage corruption in the last record
-   - `TrailingZeroPad { zero_bytes }` — pre-allocated unwritten blocks after crash
-   - `OutOfOrderDoubleCrash` — crash during recovery itself
-4. **Reproducible Reports:** Outputs machine-readable JSON (`CrashReport`) and a self-contained HTML visualization (`render_html_report`) with pass/fail matrix, durability metrics, and exact seed/scenario parameters.
-
-## Testing Your Own Storage Engine
-
-Implement the `StorageEngine` trait (3 methods: `open`, `put_ack`, `recover_all`) and pass it to `CrashRunner::run_suite`:
-
-```rust
-use crash_atlas::{CrashRunner, ReferenceWalEngine, SuiteConfig};
-
-let dir = std::env::temp_dir().join("crash_atlas_doc");
-let report = CrashRunner::run_suite::<ReferenceWalEngine>(&dir, SuiteConfig::default()).unwrap();
-assert!(report.all_passed());
-let _ = std::fs::remove_dir_all(&dir);
+```sh
+cargo test --locked
+cargo clippy --all-targets --locked -- -D warnings
+cargo run --locked -- --out-dir ./sample-report
 ```
 
-## CLI Usage
+Open `sample-report/report.html` or read `report.json` for key-level differences. The CLI writes reports even when a scenario fails. For automation, use `CrashReport::all_passed()` or inspect each JSON result. Each run creates a fresh subdirectory inside `work/`. Reports at the same output path are overwritten. Use a dedicated temporary directory.
 
-```bash
-cargo run -- --out-dir ./crash-atlas-report
+| Scenario | Operation on a disposable log after closing the writer | Expected reference result |
+|---|---|---|
+| CleanShutdown | Reopen unchanged | Pass |
+| TornTailWrite | Append a short synthetic fragment | Pass |
+| BitFlipLastFrame | Flip one bit in committed data | Fail, last acknowledged row missing |
+| TrailingZeroPad | Append zero bytes | Pass |
+| CorruptUnackedAppend | Append nonzero garbage | Pass |
+
+The reference CRC detects a damaged record and discards the unreadable tail. Without redundancy it cannot repair it. A **4/5 result** here exposes real data loss under deliberate corruption. The runner never excuses a missing acknowledged key. Invalid offsets and missing injection files return errors. The fragment and garbage tests use synthetic suffixes, not actual partly completed transactions. No test simulates a physical loss of power.
+
+## Two-engine process check
+
+From the repository checkout with a current stable Rust toolchain, run
+
+```sh
+cargo test --locked --manifest-path external-check/Cargo.toml
+cargo run --locked --manifest-path external-check/Cargo.toml > engine-results.json
 ```
 
-Generates `report.json` and `report.html` in `./crash-atlas-report`.
+This separate development harness links CrashAtlas via a path dependency. It exercises redb and SQLite (rusqlite with bundled SQLite, WAL and FULL synchronous writes) using their own transaction APIs. At a pipe barrier after eight acknowledged commits, a parent process either allows clean exit, terminates the writer, or terminates it while a ninth write is still uncommitted. Each of the six combinations runs ten times in separate temporary directories. The parent checks every recovered key and value via `crash_atlas::compare_recovery`. Missing, altered and unexpected rows fail the run. The helper exits unsuccessfully on any mismatch or engine error. Run it through the commands above, never by calling its private writer mode yourself.
+
+These are deterministic checkpoints, not random crashes during commit, physical power cuts or proof of durability. Exact snapshot comparison is valid only when the commit boundary is known. The harness lives in the repository so downstream users of the crate do not need either engine.
+
+## Integrate another engine
+
+For file mutation tests implement `StorageEngine` with `name`, `open`, `put_ack`, `primary_log_path` and `recover_all`. Use only a dedicated file beneath the provided run directory. Choose scenarios appropriate for that file format. Run `CrashRunner::run_suite::<YourEngine>(&dir, config)`. For process-level checks use the standalone harness pattern and the shared snapshot comparison instead. Never point a probe at live data.
 
 ## License
 
-Dual-licensed under `MIT OR Apache-2.0`.
+MIT OR Apache-2.0
