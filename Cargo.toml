@@ -1,0 +1,16 @@
+[package]
+name = "crash-atlas"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT OR Apache-2.0"
+description = "Open-source crash-consistency & recovery testing platform for storage engines: injects torn writes, partial flushes, and process kills, verifies acknowledged-write durability, and outputs reproducible JSON + HTML reports."
+keywords = ["storage", "crash-consistency", "testing", "wal", "reliability"]
+categories = ["development-tools::testing", "filesystem"]
+readme = "README.md"
+
+[dependencies]
+crc32fast = "1.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
